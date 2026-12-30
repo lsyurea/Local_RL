@@ -20,6 +20,7 @@ flowchart TD
     ENGINE --> GRPO["2. GRPO SLM Rollout Env (GRPORolloutEnv)<br/>Verifiable Tasks + Radix Slot Router + UCB1 Bandit"]
     BUDGET --> LLAMA["Hardware-Tuned llama.cpp Launcher<br/>-fa on, -ctk/-ctv q8_0, --cache-reuse, -np"]
     LLAMA --> GRPO
+    NVML["Local Grafana-Style Dashboard (local-rl dashboard)<br/>NVML GPU/VRAM/HBM + CPU/RAM + PCIe + /metrics"] -. live poll .-> LLAMA
 ```
 
 ### What's Inside
@@ -35,6 +36,9 @@ flowchart TD
 4. **`llama.cpp` Backend & Verifiable-Reward GRPO Rollout Environment (`local_rl.llama_backend`, `local_rl.slm_rl`)**
    - Hardware-safe `llama-server` flag generator (`-ngl 99`, `-fa on`, `-ctk q8_0 -ctv q8_0`, `--cache-reuse 256`, `--cont-batching`, safe `-c`/`-np`/`-ub`).
    - Deterministic, zero-cost verifiable RL tasks (**Countdown Arithmetic** with safe AST verifier, **Boolean Logic**, **Structured JSON Extraction**), **GRPO group-relative advantage** computation, Radix-guided slot routing, online **UCB1 sampling bandit**, and JSONL trajectory export.
+5. **Grafana-Style Local Hardware Telemetry Dashboard (`local_rl.monitor`)**
+   - Zero-dependency local web dashboard (`http://127.0.0.1:8765`, offline dark UI) + standard **Prometheus `/metrics`** endpoint.
+   - Polls NVIDIA `nvml.dll` / `libnvidia-ml.so.1` directly via `ctypes` (sub-ms overhead) and host OS counters for **GPU Compute %**, **Memory Controller %**, **VRAM / HBM usage (auto-detecting GDDR6/GDDR6X/GDDR7/HBM2e/HBM3/HBM3e)**, **CPU %**, **Host RAM**, **PCIe H2D/D2H bandwidth**, **Temp & Power vs TDP**, **Active CUDA processes**, and live **`llama-server` KV slot status**.
 
 ---
 
@@ -117,7 +121,17 @@ local-rl train-scheduler --profile profiles/rtx3050_laptop_4gb.json --algo dqn -
 local-rl grpo-rollout --profile profiles/rtx3050_laptop_4gb.json --mock --tasks 12 --group-size 4 --export-jsonl runs/grpo_demo.jsonl
 ```
 
-### 4. Run Live with `llama.cpp` + Free GGUF SLMs ($0 Cost)
+### 4. Launch the Grafana-Style Local Hardware Dashboard (GPU, CPU, VRAM/HBM, PCIe)
+```bash
+# Start live dashboard at http://127.0.0.1:8765 (and Prometheus metrics at /metrics)
+local-rl dashboard --port 8765 --interval 1.0
+
+# Or print a quick terminal telemetry snapshot (no browser)
+local-rl dashboard --snapshot
+```
+> Works completely offline with zero Grafana/Prometheus/Docker setup — and also exposes `/metrics` if you want to scrape `Local_RL` from an external Prometheus + Grafana stack later.
+
+### 5. Run Live with `llama.cpp` + Free GGUF SLMs ($0 Cost)
 Install `llama.cpp` and download a free Apache-2.0 GGUF SLM (`Qwen2.5-1.5B-Instruct-Q4_K_M`, ~1.06 GB):
 
 **Windows (PowerShell):**

@@ -6,6 +6,8 @@ import argparse
 import json
 import shlex
 import sys
+import time
+import webbrowser
 from pathlib import Path
 
 from local_rl.hardware.memory_budget import compute_memory_budget, recommend_slms
@@ -19,6 +21,8 @@ from local_rl.hardware.profiler import (
 from local_rl.hardware.slm_catalog import get_slm_spec, list_slm_ids
 from local_rl.llama_backend.client import LlamaServerClient, MockLlamaClient
 from local_rl.llama_backend.launcher import build_llama_server_command, build_recommended_server_config
+from local_rl.monitor.collector import HardwareTelemetryCollector
+from local_rl.monitor.server import DashboardServer
 from local_rl.rl_env.scheduler_env import KVSchedulerConfig
 from local_rl.rl_env.trainer import run_scheduler_benchmark
 from local_rl.slm_rl.grpo_env import GRPORolloutEnv
@@ -202,6 +206,65 @@ def _cmd_grpo_rollout(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_dashboard(args: argparse.Namespace) -> int:
+    collector = HardwareTelemetryCollector(
+        interval_s=args.interval,
+        llama_url=None if args.no_llama_poll else args.llama_url,
+        demo_mode=args.demo,
+        log_jsonl=args.log_jsonl,
+    )
+    if args.snapshot:
+        # Take two samples 0.2s apart so CPU delta utilization is accurate
+        collector.sample_once()
+        time.sleep(0.2)
+        s = collector.sample_once()
+        collector.stop()
+        if args.json:
+            print(json.dumps(s.to_dict(), indent=2))
+            return 0
+        print("=== Local_RL Live Hardware Telemetry Snapshot ===")
+        print(f"GPU ({s.memory_type:<6})    : {s.gpu_name}")
+        print(f"GPU Compute / Mem : {s.gpu_util_pct:.1f}% core | {s.gpu_mem_ctrl_util_pct:.1f}% mem-ctrl")
+        print(
+            f"GPU Memory        : {s.vram_used_mib:.1f} / {s.vram_total_mib:.1f} MiB "
+            f"({s.vram_util_pct:.1f}%, {s.vram_free_mib:.1f} MiB free)"
+        )
+        print(
+            f"Power / Thermal   : {s.gpu_power_w:.2f} W / {s.gpu_power_limit_w:.1f} W cap | "
+            f"{s.gpu_temp_c:.0f} C | SM {s.gpu_sm_clock_mhz:.0f} MHz / Mem {s.gpu_mem_clock_mhz:.0f} MHz"
+        )
+        print(f"PCIe Bandwidth    : Rx (H2D) {s.pcie_rx_mbs:.2f} MB/s | Tx (D2H) {s.pcie_tx_mbs:.2f} MB/s")
+        print(f"CPU Utilization   : {s.cpu_util_pct:.1f}% ({s.cpu_cores_physical}C/{s.cpu_cores_logical}T)")
+        print(
+            f"Host System RAM   : {s.ram_used_gib:.2f} / {s.ram_total_gib:.2f} GiB "
+            f"({s.ram_util_pct:.1f}%, {s.ram_available_gib:.2f} GiB free)"
+        )
+        print(
+            f"llama-server      : {'ONLINE' if s.llama_online else 'OFFLINE'} "
+            f"(slots {s.llama_slots_busy}/{s.llama_slots_total}, cached {s.llama_cached_tokens} tok)"
+        )
+        return 0
+
+    server = DashboardServer(collector=collector, host=args.host, port=args.port)
+    url = server.start(background=True)
+    print(f"Local_RL Grafana-style Hardware Dashboard running at: {url}")
+    print(f"Prometheus metrics endpoint available at:            {url}/metrics")
+    print("Press Ctrl+C to stop.")
+    if not args.no_browser:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\nShutting down dashboard server...")
+    finally:
+        server.stop()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="local-rl",
@@ -262,6 +325,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_grpo.add_argument("--export-jsonl", type=str, default=None)
     p_grpo.add_argument("--out-json", type=str, default=None)
     p_grpo.set_defaults(func=_cmd_grpo_rollout)
+
+    p_dash = sub.add_parser(
+        "dashboard",
+        help="Launch Grafana-style local hardware telemetry dashboard (GPU/CPU/VRAM/HBM/PCIe + /metrics).",
+    )
+    p_dash.add_argument("--host", type=str, default="127.0.0.1")
+    p_dash.add_argument("--port", type=int, default=8765)
+    p_dash.add_argument("--interval", type=float, default=1.0, help="Sampling interval in seconds.")
+    p_dash.add_argument("--llama-url", type=str, default="http://127.0.0.1:8080", help="Optional llama-server URL.")
+    p_dash.add_argument("--no-llama-poll", action="store_true", help="Disable polling llama-server /slots.")
+    p_dash.add_argument("--demo", action="store_true", help="Use synthetic GPU/CPU load waveforms for demo.")
+    p_dash.add_argument("--log-jsonl", type=str, default=None, help="Append telemetry samples to JSONL.")
+    p_dash.add_argument("--snapshot", action="store_true", help="Print a one-shot telemetry snapshot and exit.")
+    p_dash.add_argument("--json", action="store_true", help="Output JSON when used with --snapshot.")
+    p_dash.add_argument("--no-browser", action="store_true", help="Do not auto-open the web browser.")
+    p_dash.set_defaults(func=_cmd_dashboard)
 
     return parser
 
