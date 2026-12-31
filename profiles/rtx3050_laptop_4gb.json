@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-30T13:40:25Z",
+  "timestamp_utc": "2026-12-31T09:27:14Z",
   "gpu": {
     "name": "NVIDIA GeForce RTX 3050 Laptop GPU",
     "vendor": "NVIDIA",
@@ -14,9 +14,9 @@
     "l2_cache_mib": 1.5,
     "shared_mem_per_sm_kib": 100.0,
     "theoretical_vram_bw_gbs": 176.03,
-    "measured_vram_bw_gbs": 166.33,
-    "measured_pcie_h2d_gbs": 6.63,
-    "measured_pcie_d2h_gbs": 6.55,
+    "measured_vram_bw_gbs": 166.53,
+    "measured_pcie_h2d_gbs": 6.64,
+    "measured_pcie_d2h_gbs": 6.56,
     "power_limit_w": null,
     "driver_version": "621.14",
     "cuda_available": true
@@ -26,9 +26,9 @@
     "physical_cores": 8,
     "logical_cores": 16,
     "total_ram_gib": 13.86,
-    "available_ram_gib": 3.18,
+    "available_ram_gib": 3.34,
     "os_name": "Windows 11",
     "architecture": "AMD64"
   },
-  "recommended_host_kv_swap_mib": 586.1
+  "recommended_host_kv_swap_mib": 615.6
 }

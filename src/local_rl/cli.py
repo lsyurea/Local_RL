@@ -10,6 +10,7 @@ import time
 import webbrowser
 from pathlib import Path
 
+from local_rl.cloud_sync import BackgroundTelemetrySyncer, CloudSyncClient
 from local_rl.hardware.memory_budget import compute_memory_budget, recommend_slms
 from local_rl.hardware.profiler import (
     HardwareProfile,
@@ -42,6 +43,12 @@ def _cmd_profile(args: argparse.Namespace) -> int:
     if args.save:
         dest = save_hardware_profile(hw, args.save)
         print(f"Saved hardware profile to {dest}")
+    if args.cloud_url:
+        try:
+            CloudSyncClient(args.cloud_url, args.api_key).push_hardware_profile(hw)
+            print(f"Synced hardware profile to {args.cloud_url}")
+        except Exception as exc:
+            print(f"Warning: cloud sync failed: {exc}", file=sys.stderr)
     if args.json:
         print(json.dumps(hw.to_dict(), indent=2))
         return 0
@@ -145,6 +152,12 @@ def _cmd_train_scheduler(args: argparse.Namespace) -> int:
         dest = Path(args.out_json)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8")
+    if args.cloud_url:
+        try:
+            CloudSyncClient(args.cloud_url, args.api_key).push_scheduler_run(report, hardware=hw)
+            print(f"Synced scheduler benchmark to {args.cloud_url}")
+        except Exception as exc:
+            print(f"Warning: cloud sync failed: {exc}", file=sys.stderr)
 
     print(
         f"=== Systems-RL Paged+Radix KV Scheduler Benchmark ({report.algorithm.upper()}) ===\n"
@@ -203,6 +216,17 @@ def _cmd_grpo_rollout(args: argparse.Namespace) -> int:
         dest = Path(args.out_json)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(json.dumps(res.to_summary_dict(), indent=2) + "\n", encoding="utf-8")
+    if args.cloud_url:
+        try:
+            CloudSyncClient(args.cloud_url, args.api_key).push_grpo_run(
+                res,
+                model_id=args.model,
+                gpu_name=hw.gpu.name,
+                backend_label=backend_label,
+            )
+            print(f"Synced GRPO rollouts to {args.cloud_url}")
+        except Exception as exc:
+            print(f"Warning: cloud sync failed: {exc}", file=sys.stderr)
     return 0
 
 
@@ -245,10 +269,23 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
         )
         return 0
 
-    server = DashboardServer(collector=collector, host=args.host, port=args.port)
+    server = DashboardServer(
+        collector=collector,
+        host=args.host,
+        port=args.port,
+        auth_token=args.token,
+    )
     url = server.start(background=True)
+    syncer: BackgroundTelemetrySyncer | None = None
+    if args.cloud_url:
+        sync_client = CloudSyncClient(args.cloud_url, args.api_key)
+        syncer = BackgroundTelemetrySyncer(collector, sync_client, sync_interval_s=args.sync_interval)
+        syncer.start()
+        print(f"Cloud telemetry sync active -> {args.cloud_url} (every {args.sync_interval:.1f}s)")
     print(f"Local_RL Grafana-style Hardware Dashboard running at: {url}")
     print(f"Prometheus metrics endpoint available at:            {url}/metrics")
+    if args.token:
+        print("Bearer token protection enabled for /api/* and /metrics.")
     print("Press Ctrl+C to stop.")
     if not args.no_browser:
         try:
@@ -261,6 +298,8 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print("\nShutting down dashboard server...")
     finally:
+        if syncer is not None:
+            syncer.stop()
         server.stop()
     return 0
 
@@ -276,6 +315,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_prof.add_argument("--no-bench", action="store_true", help="Skip CUDA bandwidth microbenchmarks.")
     p_prof.add_argument("--save", type=str, default=None, help="Save JSON profile to file.")
     p_prof.add_argument("--json", action="store_true", help="Output raw JSON.")
+    p_prof.add_argument("--cloud-url", type=str, default=None, help="Optional Local_RL Cloud Studio URL.")
+    p_prof.add_argument("--api-key", type=str, default=None, help="Bearer ingest key for Cloud Studio.")
     p_prof.set_defaults(func=_cmd_profile)
 
     p_rec = sub.add_parser("recommend", help="Rank free SLMs and optimal llama.cpp settings for this GPU.")
@@ -310,6 +351,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rl.add_argument("--preset-rtx3050", action="store_true")
     p_rl.add_argument("--save-weights", type=str, default=None)
     p_rl.add_argument("--out-json", type=str, default=None)
+    p_rl.add_argument("--cloud-url", type=str, default=None, help="Optional Local_RL Cloud Studio URL.")
+    p_rl.add_argument("--api-key", type=str, default=None, help="Bearer ingest key for Cloud Studio.")
     p_rl.set_defaults(func=_cmd_train_scheduler)
 
     p_grpo = sub.add_parser("grpo-rollout", help="Run small-scale verifiable-reward GRPO SLM rollouts.")
@@ -324,6 +367,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_grpo.add_argument("--preset-rtx3050", action="store_true")
     p_grpo.add_argument("--export-jsonl", type=str, default=None)
     p_grpo.add_argument("--out-json", type=str, default=None)
+    p_grpo.add_argument("--cloud-url", type=str, default=None, help="Optional Local_RL Cloud Studio URL.")
+    p_grpo.add_argument("--api-key", type=str, default=None, help="Bearer ingest key for Cloud Studio.")
     p_grpo.set_defaults(func=_cmd_grpo_rollout)
 
     p_dash = sub.add_parser(
@@ -337,6 +382,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_dash.add_argument("--no-llama-poll", action="store_true", help="Disable polling llama-server /slots.")
     p_dash.add_argument("--demo", action="store_true", help="Use synthetic GPU/CPU load waveforms for demo.")
     p_dash.add_argument("--log-jsonl", type=str, default=None, help="Append telemetry samples to JSONL.")
+    p_dash.add_argument("--token", type=str, default=None, help="Optional Bearer token protecting /api/* & /metrics.")
+    p_dash.add_argument("--cloud-url", type=str, default=None, help="Optional Local_RL Cloud Studio URL for batch sync.")
+    p_dash.add_argument("--api-key", type=str, default=None, help="Bearer ingest key for Cloud Studio.")
+    p_dash.add_argument("--sync-interval", type=float, default=5.0, help="Cloud telemetry flush interval in seconds.")
     p_dash.add_argument("--snapshot", action="store_true", help="Print a one-shot telemetry snapshot and exit.")
     p_dash.add_argument("--json", action="store_true", help="Output JSON when used with --snapshot.")
     p_dash.add_argument("--no-browser", action="store_true", help="Do not auto-open the web browser.")

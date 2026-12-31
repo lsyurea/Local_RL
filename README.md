@@ -3,6 +3,10 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![Cost: $0](https://img.shields.io/badge/cost-%240%20local%20%2F%20free-brightgreen.svg)](#zero-cost-design)
+[![Cloud Studio](https://img.shields.io/badge/Live%20Cloud%20Studio-Google%20Cloud%20Run-4285F4.svg)](https://local-rl-307586730161.us-central1.run.app)
+
+**Live Interactive Cloud Studio (Google Cloud Run + MongoDB Atlas M0, $0 Tier):**
+**[https://local-rl-307586730161.us-central1.run.app](https://local-rl-307586730161.us-central1.run.app)**
 
 **Zero-cost, on-device Small Language Model (SLM) inference and small-scale Reinforcement Learning (RL) environment** optimized for constrained consumer NVIDIA GPUs (profiled and tuned on an **NVIDIA GeForce RTX 3050 Laptop 4 GB**).
 
@@ -39,6 +43,11 @@ flowchart TD
 5. **Grafana-Style Local Hardware Telemetry Dashboard (`local_rl.monitor`)**
    - Zero-dependency local web dashboard (`http://127.0.0.1:8765`, offline dark UI) + standard **Prometheus `/metrics`** endpoint.
    - Polls NVIDIA `nvml.dll` / `libnvidia-ml.so.1` directly via `ctypes` (sub-ms overhead) and host OS counters for **GPU Compute %**, **Memory Controller %**, **VRAM / HBM usage (auto-detecting GDDR6/GDDR6X/GDDR7/HBM2e/HBM3/HBM3e)**, **CPU %**, **Host RAM**, **PCIe H2D/D2H bandwidth**, **Temp & Power vs TDP**, **Active CUDA processes**, and live **`llama-server` KV slot status**.
+6. **Cloud Studio (`web/`, Next.js on Google Cloud Run + MongoDB Atlas M0)**
+   - **Hardware Telemetry Tab:** Replays persisted RTX 3050 telemetry from MongoDB Atlas M0, runs simulated Demo waveforms, OR connects directly to your laptop's live `http://127.0.0.1:8765` via CORS + Private Network Access (`Access-Control-Allow-Private-Network: true`).
+   - **Interactive GPU & SLM Budgeter Tab:** Adjust GPU presets (RTX 3050 4 GB → H100 80 GB HBM3), VRAM sliders, SLMs, and KV quantization to inspect VRAM breakdown & copy tuned `llama-server` commands.
+   - **Interactive Paged + Radix KV Simulator Tab:** Step/animate a 56-block 4 GB VRAM block pool & Radix prefix tree in-browser comparing **FCFS**, **Radix-LRU**, **Radix + CPU Offload**, and **RL Policy**.
+   - **MongoDB RL & GRPO Runs Tab:** Inspects persisted Systems-RL policy comparisons and GRPO `<think>/<answer>` rollouts with verifiable rewards & group-relative advantages synced from local runs via `local_rl.cloud_sync`.
 
 ---
 
@@ -121,15 +130,22 @@ local-rl train-scheduler --profile profiles/rtx3050_laptop_4gb.json --algo dqn -
 local-rl grpo-rollout --profile profiles/rtx3050_laptop_4gb.json --mock --tasks 12 --group-size 4 --export-jsonl runs/grpo_demo.jsonl
 ```
 
-### 4. Launch the Grafana-Style Local Hardware Dashboard (GPU, CPU, VRAM/HBM, PCIe)
+### 4. Launch the Grafana-Style Local Hardware Dashboard & Sync to Cloud Studio
 ```bash
-# Start live dashboard at http://127.0.0.1:8765 (and Prometheus metrics at /metrics)
+# Start live local dashboard at http://127.0.0.1:8765 (+ Prometheus at /metrics)
 local-rl dashboard --port 8765 --interval 1.0
+
+# Optional: stream batched telemetry & sync RL/GRPO runs to Cloud Studio (MongoDB Atlas M0)
+export LOCAL_RL_CLOUD_URL="https://local-rl-307586730161.us-central1.run.app"
+export LOCAL_RL_API_KEY="<your-ingest-key>"
+local-rl dashboard --cloud-url "$LOCAL_RL_CLOUD_URL" --sync-interval 5.0
+local-rl train-scheduler --algo reinforce --cloud-url "$LOCAL_RL_CLOUD_URL"
+local-rl grpo-rollout --mock --cloud-url "$LOCAL_RL_CLOUD_URL"
 
 # Or print a quick terminal telemetry snapshot (no browser)
 local-rl dashboard --snapshot
 ```
-> Works completely offline with zero Grafana/Prometheus/Docker setup — and also exposes `/metrics` if you want to scrape `Local_RL` from an external Prometheus + Grafana stack later.
+> Works completely offline with zero Grafana/Prometheus/Docker setup — exposes `/metrics` for Prometheus, supports live browser-to-localhost connection from the Cloud Studio UI via CORS/PNA, and optionally persists runs in **MongoDB Atlas M0** (with automatic 7-day TTL on raw telemetry).
 
 ### 5. Run Live with `llama.cpp` + Free GGUF SLMs ($0 Cost)
 Install `llama.cpp` and download a free Apache-2.0 GGUF SLM (`Qwen2.5-1.5B-Instruct-Q4_K_M`, ~1.06 GB):

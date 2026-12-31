@@ -29,3 +29,19 @@ jobs:
           local-rl grpo-rollout --preset-rtx3050 --mock --tasks 6 --group-size 4
           local-rl train-scheduler --preset-rtx3050 --algo reinforce --episodes 15 --eval-episodes 4
           local-rl dashboard --demo --snapshot
+
+  web-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install and build Next.js Cloud Studio
+        run: |
+          npm install
+          npm run typecheck
+          npm run build

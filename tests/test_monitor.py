@@ -95,3 +95,35 @@ def test_dashboard_http_server_endpoints() -> None:
         with pytest.raises(urllib.error.HTTPError) as exc_info:
             urllib.request.urlopen(f"{base}/does-not-exist", timeout=3)
         assert exc_info.value.code == 404
+
+
+def test_dashboard_cors_pna_and_bearer_token_guard() -> None:
+    collector = HardwareTelemetryCollector(interval_s=0.2, llama_url=None, demo_mode=True)
+    with DashboardServer(collector=collector, host="127.0.0.1", port=0, auth_token="secret-123") as srv:
+        base = srv.url
+
+        # OPTIONS preflight returns CORS + Private Network Access header
+        opt_req = urllib.request.Request(
+            f"{base}/api/latest",
+            method="OPTIONS",
+            headers={"Origin": "https://local-rl.run.app"},
+        )
+        with urllib.request.urlopen(opt_req, timeout=3) as resp:
+            assert resp.status == 204
+            assert resp.headers.get("Access-Control-Allow-Private-Network") == "true"
+            assert resp.headers.get("Access-Control-Allow-Origin") == "https://local-rl.run.app"
+
+        # Missing token rejected with 401
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(f"{base}/api/latest", timeout=3)
+        assert exc_info.value.code == 401
+
+        # Valid Bearer token succeeds
+        auth_req = urllib.request.Request(
+            f"{base}/api/latest",
+            headers={"Authorization": "Bearer secret-123"},
+        )
+        with urllib.request.urlopen(auth_req, timeout=3) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8"))["gpu_available"] is True
+

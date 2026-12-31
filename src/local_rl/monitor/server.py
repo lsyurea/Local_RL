@@ -21,10 +21,12 @@ class DashboardServer:
         collector: HardwareTelemetryCollector,
         host: str = "127.0.0.1",
         port: int = 8765,
+        auth_token: str | None = None,
     ) -> None:
         self.collector = collector
         self.host = host
         self.requested_port = port
+        self.auth_token = auth_token.strip() if auth_token else None
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -40,19 +42,44 @@ class DashboardServer:
 
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         collector = self.collector
+        auth_token = self.auth_token
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:
                 # Silence noisy per-second access logs
                 return
 
+            def _write_cors_headers(self) -> None:
+                origin = self.headers.get("Origin") or "*"
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                # Enables HTTPS Cloud Run / GitHub Pages UI to connect to localhost:8765 in Chrome/Edge
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+
             def _send(self, code: int, body: bytes, content_type: str) -> None:
                 self.send_response(code)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
+                self._write_cors_headers()
                 self.end_headers()
                 self.wfile.write(body)
+
+            def _is_authorized(self, parsed: urllib.parse.ParseResult) -> bool:
+                if not auth_token:
+                    return True
+                header = self.headers.get("Authorization", "")
+                if header == f"Bearer {auth_token}":
+                    return True
+                qs = urllib.parse.parse_qs(parsed.query)
+                return bool(qs.get("token") and qs["token"][0] == auth_token)
+
+            def do_OPTIONS(self) -> None:
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self._write_cors_headers()
+                self.end_headers()
 
             def do_GET(self) -> None:
                 parsed = urllib.parse.urlparse(self.path)
@@ -65,6 +92,10 @@ class DashboardServer:
                 if path == "/health":
                     body = json.dumps({"status": "ok"}).encode("utf-8")
                     self._send(HTTPStatus.OK, body, "application/json")
+                    return
+
+                if not self._is_authorized(parsed):
+                    self._send(HTTPStatus.UNAUTHORIZED, b'{"error":"unauthorized"}', "application/json")
                     return
 
                 if path == "/api/latest":

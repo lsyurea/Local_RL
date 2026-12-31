@@ -29,3 +29,17 @@ runs/
 Thumbs.db
 .vscode/
 .idea/
+
+# Environment secrets (NEVER commit)
+.env
+.env.local
+.env.*.local
+
+# Next.js web app build artifacts
+web/node_modules/
+web/.next/
+web/out/
+web/.vercel/
+*.tsbuildinfo
+
+
