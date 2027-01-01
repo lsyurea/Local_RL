@@ -81,6 +81,7 @@ class CloudSyncClient:
                 "timestamp": time.time(),
                 "report": report.to_dict(),
                 "hardware": hardware.to_dict() if hardware is not None else None,
+                "perfetto_trace": report.perfetto_trace,
             }
         )
 
@@ -102,6 +103,7 @@ class CloudSyncClient:
                 "backend": backend_label,
                 "summary": result.to_summary_dict(),
                 "samples": [asdict(s) for s in result.samples[:max_samples]],
+                "perfetto_trace": result.perfetto_trace,
             }
         )
 

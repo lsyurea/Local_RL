@@ -25,6 +25,7 @@ from local_rl.hardware.slm_catalog import SLMSpec, get_slm_spec
 from local_rl.kv_engine.paged_allocator import BlockTable, PagedKVAllocator, Tier
 from local_rl.kv_engine.radix_tree import RadixNode, RadixPrefixTree
 from local_rl.rl_env.workload import InferenceRequest, WorkloadConfig, generate_workload
+from local_rl.tracing import PerfettoTraceBuilder, diagnose_bottleneck, percentiles_ms
 
 ACTION_NAMES: dict[int, str] = {
     0: "admit_radix_best",   # Admit waiting request with highest cached prefix match
@@ -56,7 +57,7 @@ class KVSchedulerConfig:
 
 @dataclass
 class EpisodeMetrics:
-    """Aggregated hardware and scheduling metrics for one episode."""
+    """Aggregated hardware, MLOps serving, and KV-scheduling metrics for one episode."""
 
     steps: int
     total_requests: int
@@ -74,6 +75,21 @@ class EpisodeMetrics:
     pcie_traffic_mib: float
     mean_gpu_util: float
     total_reward: float
+    # Rich MLOps serving & bottleneck metrics
+    qps: float = 0.0
+    per_req_decode_tok_s: float = 0.0
+    effective_prefill_tok_s: float = 0.0
+    ttft_p50_ms: float = 0.0
+    ttft_p95_ms: float = 0.0
+    ttft_p99_ms: float = 0.0
+    itl_p95_ms: float = 0.0
+    itl_p99_ms: float = 0.0
+    tpot_mean_ms: float = 0.0
+    e2e_p50_ms: float = 0.0
+    e2e_p99_ms: float = 0.0
+    evicted_gpu_blocks: int = 0
+    peak_active_kv_pct: float = 0.0
+    bottleneck_breakdown: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -125,7 +141,18 @@ class KVSchedulerEnv:
         self.step_idx: int = 0
         self.sim_time_ms: float = 0.0
         self._req_start_ms: dict[int, float] = {}
+        self._req_ttft_map: dict[int, float] = {}
         self._req_latencies_ms: list[float] = []
+        self._req_ttft_ms: list[float] = []
+        self._req_tpot_ms: list[float] = []
+        self._step_itl_ms: list[float] = []
+        self._total_queue_wait_ms: float = 0.0
+        self._total_prefill_ms: float = 0.0
+        self._total_decode_ms: float = 0.0
+        self._total_pcie_ms: float = 0.0
+        self._total_preempt_penalty_ms: float = 0.0
+        self._peak_active_kv_pct: float = 0.0
+        self._trace: PerfettoTraceBuilder | None = None
         self._total_decoded_tokens: int = 0
         self._total_prompt_tokens: int = 0
         self._saved_prefill_tokens: int = 0
@@ -137,7 +164,12 @@ class KVSchedulerEnv:
         self._seed: int = 0
         self.reset(seed=0)
 
-    def reset(self, seed: int | None = None) -> tuple[np.ndarray, dict[str, Any]]:
+    def reset(
+        self,
+        seed: int | None = None,
+        record_trace: bool = False,
+        trace_title: str | None = None,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
         if seed is not None:
             self._seed = int(seed)
         else:
@@ -159,7 +191,32 @@ class KVSchedulerEnv:
         self.step_idx = 0
         self.sim_time_ms = 0.0
         self._req_start_ms = {}
+        self._req_ttft_map = {}
         self._req_latencies_ms = []
+        self._req_ttft_ms = []
+        self._req_tpot_ms = []
+        self._step_itl_ms = []
+        self._total_queue_wait_ms = 0.0
+        self._total_prefill_ms = 0.0
+        self._total_decode_ms = 0.0
+        self._total_pcie_ms = 0.0
+        self._total_preempt_penalty_ms = 0.0
+        self._peak_active_kv_pct = 0.0
+        self._trace = (
+            PerfettoTraceBuilder(
+                title=trace_title or f"KVScheduler ({self.spec.model_id}, seed={self._seed})",
+                metadata={
+                    "model_id": self.spec.model_id,
+                    "gpu_name": self.config.hardware.gpu.name,
+                    "gpu_blocks": self.num_gpu_blocks,
+                    "cpu_swap_blocks": self.num_cpu_blocks,
+                    "kv_quant": self.config.kv_quant,
+                    "seed": self._seed,
+                },
+            )
+            if record_trace
+            else None
+        )
         self._total_decoded_tokens = 0
         self._total_prompt_tokens = 0
         self._saved_prefill_tokens = 0
@@ -171,6 +228,9 @@ class KVSchedulerEnv:
 
         self._ingest_arrivals()
         return self._build_observation(), self._build_info()
+
+    def get_perfetto_trace(self) -> dict[str, Any] | None:
+        return self._trace.to_dict() if self._trace is not None else None
 
     def _ingest_arrivals(self) -> None:
         while (
@@ -273,6 +333,66 @@ class KVSchedulerEnv:
             match.promoted_from_cpu_blocks * self.budget.kv_bytes_per_block,
             direction="h2d",
         )
+        arrival_ms = self._req_start_ms.get(req.req_id, self.sim_time_ms)
+        queue_wait_ms = max(self.sim_time_ms - arrival_ms, 0.0)
+        ttft_ms = queue_wait_ms + promote_ms + prefill_ms
+        self._req_ttft_map[req.req_id] = ttft_ms
+        self._req_ttft_ms.append(ttft_ms)
+        self._total_queue_wait_ms += queue_wait_ms
+        self._total_prefill_ms += prefill_ms
+        self._total_pcie_ms += promote_ms
+
+        if self._trace is not None:
+            if queue_wait_ms > 0.5:
+                self._trace.add_span(
+                    f"queue_req_{req.req_id}",
+                    "queue",
+                    arrival_ms,
+                    queue_wait_ms,
+                    pid=PerfettoTraceBuilder.PID_HOST,
+                    tid=PerfettoTraceBuilder.TID_QUEUE,
+                    args={"req_id": req.req_id, "family": req.family_id},
+                )
+            self._trace.add_span(
+                f"radix_match_req_{req.req_id}",
+                "radix",
+                self.sim_time_ms,
+                0.35,
+                pid=PerfettoTraceBuilder.PID_HOST,
+                tid=PerfettoTraceBuilder.TID_RADIX,
+                args={
+                    "matched_blocks": len(matched_gpu),
+                    "total_blocks": req.num_prompt_blocks,
+                    "promoted_cpu": match.promoted_from_cpu_blocks,
+                },
+            )
+            cursor_ms = self.sim_time_ms
+            if promote_ms > 0.0:
+                self._trace.add_span(
+                    f"pcie_h2d_req_{req.req_id}",
+                    "pcie",
+                    cursor_ms,
+                    promote_ms,
+                    pid=PerfettoTraceBuilder.PID_GPU,
+                    tid=PerfettoTraceBuilder.TID_PCIE,
+                    args={"blocks": match.promoted_from_cpu_blocks, "dir": "H2D"},
+                )
+                cursor_ms += promote_ms
+            if prefill_ms > 0.0:
+                self._trace.add_span(
+                    f"prefill_req_{req.req_id}",
+                    "prefill",
+                    cursor_ms,
+                    prefill_ms,
+                    pid=PerfettoTraceBuilder.PID_GPU,
+                    tid=PerfettoTraceBuilder.TID_PREFILL,
+                    args={
+                        "uncached_tokens": prefill_toks,
+                        "saved_tokens": saved_toks,
+                        "family": req.family_id,
+                    },
+                )
+
         self.running.append(_ActiveSequence(req=req, table=table, locked_node=node))
         return True, (prefill_ms + promote_ms), saved_toks, prefill_toks
 
@@ -287,12 +407,28 @@ class KVSchedulerEnv:
         if not self.running:
             return False
         victim = self.running.pop()
+        lost_tokens = victim.req.decoded_tokens
         self._release_sequence(victim)
         victim.req.prefill_done = False
         victim.req.decoded_tokens = 0
         victim.req.preempt_count += 1
         self.waiting.insert(0, victim.req)
         self._preemptions += 1
+        # Attribute wasted decode + recompute penalty for bottleneck reporting
+        penalty_ms = estimate_prefill_ms(
+            self.config.hardware, self.spec, num_tokens=max(lost_tokens, 16), weight_quant=self.config.weight_quant
+        )
+        self._total_preempt_penalty_ms += penalty_ms
+        if self._trace is not None:
+            self._trace.add_span(
+                f"preempt_req_{victim.req.req_id}",
+                "preempt",
+                self.sim_time_ms,
+                max(penalty_ms, 2.0),
+                pid=PerfettoTraceBuilder.PID_GPU,
+                tid=PerfettoTraceBuilder.TID_PREEMPT,
+                args={"req_id": victim.req.req_id, "lost_decode_tokens": lost_tokens},
+            )
         return True
 
     def step(self, action: int) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
@@ -340,11 +476,23 @@ class KVSchedulerEnv:
         elif action == 4:
             offloaded = self.radix.offload_leaf_to_cpu(policy="lru", current_step=self.step_idx, max_blocks=6)
             if offloaded > 0:
-                step_latency_ms += estimate_pcie_swap_ms(
+                swap_ms = estimate_pcie_swap_ms(
                     self.config.hardware,
                     offloaded * self.budget.kv_bytes_per_block,
                     direction="d2h",
                 )
+                step_latency_ms += swap_ms
+                self._total_pcie_ms += swap_ms
+                if self._trace is not None:
+                    self._trace.add_span(
+                        f"pcie_d2h_offload_{offloaded}b",
+                        "pcie",
+                        self.sim_time_ms,
+                        swap_ms,
+                        pid=PerfettoTraceBuilder.PID_GPU,
+                        tid=PerfettoTraceBuilder.TID_PCIE,
+                        args={"blocks": offloaded, "dir": "D2H"},
+                    )
             else:
                 action_noop_penalty += 0.20
         elif action == 5:
@@ -353,13 +501,16 @@ class KVSchedulerEnv:
                 action_noop_penalty += 0.35
 
         # 2. Advance active batch decoding (continuous batching)
+        decode_start_ms = self.sim_time_ms + step_latency_ms
+        decode_step_accum_ms = 0.0
         if self.running:
+            initial_batch = len(self.running)
             for _ in range(self.config.decode_tokens_per_step):
                 if not self.running:
                     break
                 batch_n = len(self.running)
                 avg_kv = int(np.mean([s.table.num_tokens for s in self.running]))
-                step_latency_ms += estimate_decode_ms_per_token(
+                tok_ms = estimate_decode_ms_per_token(
                     self.config.hardware,
                     self.spec,
                     weight_quant=self.config.weight_quant,
@@ -367,6 +518,10 @@ class KVSchedulerEnv:
                     active_kv_tokens=avg_kv,
                     batch_size=batch_n,
                 )
+                step_latency_ms += tok_ms
+                decode_step_accum_ms += tok_ms
+                self._total_decode_ms += tok_ms
+                self._step_itl_ms.append(tok_ms)
 
                 finished_indices: list[int] = []
                 idx = 0
@@ -402,14 +557,53 @@ class KVSchedulerEnv:
                     done_seq.req.completed_step = self.step_idx
                     self.completed.append(done_seq.req)
                     start_ms = self._req_start_ms.get(done_seq.req.req_id, self.sim_time_ms)
-                    self._req_latencies_ms.append((self.sim_time_ms + step_latency_ms) - start_ms)
+                    e2e_ms = (self.sim_time_ms + step_latency_ms) - start_ms
+                    self._req_latencies_ms.append(e2e_ms)
+                    ttft_m = self._req_ttft_map.get(done_seq.req.req_id, 0.0)
+                    gen_ms = max(e2e_ms - ttft_m, 0.0)
+                    self._req_tpot_ms.append(gen_ms / max(done_seq.req.decoded_tokens, 1))
                     step_completed += 1
+
+            if self._trace is not None and decode_step_accum_ms > 0.0:
+                self._trace.add_span(
+                    f"decode_batch_{initial_batch}",
+                    "decode",
+                    decode_start_ms,
+                    decode_step_accum_ms,
+                    pid=PerfettoTraceBuilder.PID_GPU,
+                    tid=PerfettoTraceBuilder.TID_DECODE,
+                    args={
+                        "batch_size": initial_batch,
+                        "tokens_emitted": step_decoded_toks,
+                        "completed": step_completed,
+                    },
+                )
         else:
             # Idle tick advances wall clock modestly so waiting requests still incur queue cost
             step_latency_ms += 4.0
 
         self.sim_time_ms += step_latency_ms
         self._gpu_util_accum += self.allocator.gpu_utilization
+        evictable_blocks = sum(n.num_blocks for n in self.radix.get_evictable_leaves(tier=Tier.GPU))
+        active_blocks = max(self.allocator.used_gpu_blocks - evictable_blocks, 0)
+        active_pct = (active_blocks / max(self.num_gpu_blocks, 1)) * 100.0
+        if active_pct > self._peak_active_kv_pct:
+            self._peak_active_kv_pct = active_pct
+        if self._trace is not None:
+            self._trace.add_counter(
+                "KV_Blocks",
+                self.sim_time_ms,
+                {
+                    "active_locked": active_blocks,
+                    "cached_radix": evictable_blocks,
+                    "free_gpu": self.allocator.free_gpu_blocks,
+                },
+            )
+            self._trace.add_counter(
+                "Queue_Depth",
+                self.sim_time_ms,
+                {"waiting": len(self.waiting), "running": len(self.running)},
+            )
         self.step_idx += 1
         self._ingest_arrivals()
 
@@ -509,10 +703,30 @@ class KVSchedulerEnv:
 
     def get_episode_metrics(self) -> EpisodeMetrics:
         total_s = max(self.sim_time_ms / 1000.0, 1e-6)
-        p95 = float(np.percentile(self._req_latencies_ms, 95)) if self._req_latencies_ms else 0.0
+        e2e_pcts = percentiles_ms(self._req_latencies_ms)
+        ttft_pcts = percentiles_ms(self._req_ttft_ms)
+        itl_pcts = percentiles_ms(self._step_itl_ms)
+        tpot_mean = round(float(np.mean(self._req_tpot_ms)), 2) if self._req_tpot_ms else 0.0
+        per_req_tok_s = round(1000.0 / max(tpot_mean, 0.01), 2) if tpot_mean > 0 else 0.0
+        eff_prefill_tok_s = (
+            round(self._total_prompt_tokens / max(self._total_prefill_ms / 1000.0, 1e-6), 1)
+            if self._total_prefill_ms > 0
+            else 0.0
+        )
         pcie_mib = (
             self.allocator.total_pcie_d2h_bytes + self.allocator.total_pcie_h2d_bytes
         ) / (1024.0 * 1024.0)
+        # Scale queue wait per-request to comparable wall-clock weight (normalized by concurrency)
+        norm_queue_ms = self._total_queue_wait_ms / max(self.config.max_running_seqs, 1)
+        bottleneck = diagnose_bottleneck(
+            queue_wait_ms=norm_queue_ms,
+            pcie_swap_ms=self._total_pcie_ms,
+            prefill_compute_ms=self._total_prefill_ms,
+            decode_vram_bw_ms=self._total_decode_ms,
+            preemption_penalty_ms=self._total_preempt_penalty_ms,
+            preemptions=float(self._preemptions),
+            prefix_hit_rate=self.radix.block_hit_rate,
+        )
         return EpisodeMetrics(
             steps=self.step_idx,
             total_requests=len(self.all_requests),
@@ -523,11 +737,25 @@ class KVSchedulerEnv:
             prefix_hit_rate=round(self.radix.block_hit_rate, 4),
             total_sim_time_ms=round(self.sim_time_ms, 2),
             effective_throughput_tok_s=round(self._total_decoded_tokens / total_s, 2),
-            p95_latency_ms=round(p95, 2),
+            p95_latency_ms=e2e_pcts["p95"],
             preemptions=self._preemptions,
             pcie_swap_out_blocks=self.allocator.total_swap_out_blocks,
             pcie_swap_in_blocks=self.allocator.total_swap_in_blocks,
             pcie_traffic_mib=round(pcie_mib, 2),
             mean_gpu_util=round(self._gpu_util_accum / max(self.step_idx, 1), 4),
             total_reward=round(self._total_reward, 3),
+            qps=round(len(self.completed) / total_s, 3),
+            per_req_decode_tok_s=per_req_tok_s,
+            effective_prefill_tok_s=eff_prefill_tok_s,
+            ttft_p50_ms=ttft_pcts["p50"],
+            ttft_p95_ms=ttft_pcts["p95"],
+            ttft_p99_ms=ttft_pcts["p99"],
+            itl_p95_ms=itl_pcts["p95"],
+            itl_p99_ms=itl_pcts["p99"],
+            tpot_mean_ms=tpot_mean,
+            e2e_p50_ms=e2e_pcts["p50"],
+            e2e_p99_ms=e2e_pcts["p99"],
+            evicted_gpu_blocks=self.radix.total_evicted_gpu_blocks,
+            peak_active_kv_pct=round(self._peak_active_kv_pct, 1),
+            bottleneck_breakdown=bottleneck.to_dict(),
         )

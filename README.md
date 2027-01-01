@@ -47,7 +47,8 @@ flowchart TD
    - **Hardware Telemetry Tab:** Replays persisted RTX 3050 telemetry from MongoDB Atlas M0, runs simulated Demo waveforms, OR connects directly to your laptop's live `http://127.0.0.1:8765` via CORS + Private Network Access (`Access-Control-Allow-Private-Network: true`).
    - **Interactive GPU & SLM Budgeter Tab:** Adjust GPU presets (RTX 3050 4 GB → H100 80 GB HBM3), VRAM sliders, SLMs, and KV quantization to inspect VRAM breakdown & copy tuned `llama-server` commands.
    - **Interactive Paged + Radix KV Simulator Tab:** Step/animate a 56-block 4 GB VRAM block pool & Radix prefix tree in-browser comparing **FCFS**, **Radix-LRU**, **Radix + CPU Offload**, and **RL Policy**.
-   - **MongoDB RL & GRPO Runs Tab:** Inspects persisted Systems-RL policy comparisons and GRPO `<think>/<answer>` rollouts with verifiable rewards & group-relative advantages synced from local runs via `local_rl.cloud_sync`.
+   - **MongoDB RL & GRPO Runs Tab:** Inspects persisted Systems-RL policy comparisons (QPS, aggregate vs. per-request tok/s, TTFT P95, ITL P99) and GRPO `<think>/<answer>` rollouts with format vs. correctness rewards, zero-variance group rate, and group-relative advantages.
+   - **MLOps Profiler & Perfetto Trace Tab:** Automated latency attribution waterfall (`Queue Wait`, `PCIe Swap`, `Prefill Compute`, `Decode VRAM-BW`, `Preemption Penalty`, `Host/Verifier`), RL vs. FCFS delta cards, interactive in-page Perfetto swimlane viewer with zoom/pan/span inspection, one-click **Open Full Trace in Perfetto UI** (`ui.perfetto.dev`), and `.perfetto.json` download.
 
 ---
 
@@ -119,15 +120,15 @@ local-rl profile --save profiles/my_gpu.json
 local-rl recommend --profile profiles/my_gpu.json --kv-quant q8_0 --group-size 4
 ```
 
-### 2. Train & Benchmark the Paged+Radix Systems-RL Scheduler
+### 2. Train & Benchmark the Paged+Radix Systems-RL Scheduler (+ Perfetto Trace)
 ```bash
-local-rl train-scheduler --profile profiles/rtx3050_laptop_4gb.json --algo reinforce --episodes 120
+local-rl train-scheduler --profile profiles/rtx3050_laptop_4gb.json --algo reinforce --episodes 120 --trace-out runs/scheduler.perfetto.json
 local-rl train-scheduler --profile profiles/rtx3050_laptop_4gb.json --algo dqn --episodes 120
 ```
 
-### 3. Run the GRPO Verifiable-Reward Rollout Environment (Offline Demo)
+### 3. Run the GRPO Verifiable-Reward Rollout Environment (+ Perfetto Trace)
 ```bash
-local-rl grpo-rollout --profile profiles/rtx3050_laptop_4gb.json --mock --tasks 12 --group-size 4 --export-jsonl runs/grpo_demo.jsonl
+local-rl grpo-rollout --profile profiles/rtx3050_laptop_4gb.json --mock --tasks 12 --group-size 4 --export-jsonl runs/grpo_demo.jsonl --trace-out runs/grpo.perfetto.json
 ```
 
 ### 4. Launch the Grafana-Style Local Hardware Dashboard & Sync to Cloud Studio

@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
+import type { TraceSelection } from "@/components/ProfilerTab";
 import type { GrpoRunDoc, SchedulerRunDoc } from "@/lib/types";
 
 export function RunsTab({
@@ -8,11 +9,13 @@ export function RunsTab({
   grpoRuns,
   mongodbConnected,
   onRefresh,
+  onOpenTrace,
 }: {
   schedulerRuns: SchedulerRunDoc[];
   grpoRuns: GrpoRunDoc[];
   mongodbConnected: boolean;
   onRefresh: () => void;
+  onOpenTrace: (sel: TraceSelection) => void;
 }) {
   const [selectedGrpoIdx, setSelectedGrpoIdx] = useState(0);
   const [selectedTaskId, setSelectedTaskId] = useState<string>("");
@@ -61,7 +64,7 @@ export function RunsTab({
       <div className="panel">
         <div className="panel-header">
           <span>Persisted Systems-RL Paged+Radix Benchmarks (MongoDB Atlas)</span>
-          <span className="panel-sub">Synced from local GPU via `local-rl train-scheduler --cloud-url ...`</span>
+          <span className="panel-sub">QPS, Aggregate vs. Per-Request Tok/s, TTFT P95, ITL P99 &amp; Perfetto Traces</span>
         </div>
         <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           {schedulerRuns.length === 0 ? (
@@ -70,19 +73,29 @@ export function RunsTab({
               <code>local-rl train-scheduler --cloud-url &lt;CLOUD_RUN_URL&gt; --api-key &lt;KEY&gt;</code> on your laptop.
             </div>
           ) : (
-            schedulerRuns.slice(0, 3).map((run) => {
+            schedulerRuns.slice(0, 4).map((run) => {
               const maxReward = Math.max(...run.report.summaries.map((s) => s.mean_reward), 1);
               return (
                 <div key={run.id} className="stat-box" style={{ padding: 12 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
                     <div>
                       <strong>{run.report.algorithm.toUpperCase()}</strong> on{" "}
                       <span style={{ color: "var(--blue)" }}>{run.report.gpu_name}</span> ({run.report.model_id} ·{" "}
                       {run.report.gpu_blocks} GPU / {run.report.cpu_swap_blocks} CPU blocks)
                     </div>
-                    <div style={{ fontSize: 11.5, color: "var(--green)" }}>
-                      Train Return ({run.report.train_episodes} eps): {run.report.train_reward_start.toFixed(1)} &rarr;{" "}
-                      <strong>{run.report.train_reward_end.toFixed(1)}</strong>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <span style={{ fontSize: 11.5, color: "var(--green)" }}>
+                        Train Return ({run.report.train_episodes} eps): {run.report.train_reward_start.toFixed(1)} &rarr;{" "}
+                        <strong>{run.report.train_reward_end.toFixed(1)}</strong>
+                      </span>
+                      {run.has_trace ? (
+                        <button
+                          className="btn btn-primary"
+                          onClick={() => onOpenTrace({ kind: "scheduler", id: run.id })}
+                        >
+                          Perfetto Trace ({run.trace_events_count} ev) &rarr;
+                        </button>
+                      ) : null}
                     </div>
                   </div>
                   <table className="table">
@@ -90,12 +103,14 @@ export function RunsTab({
                       <tr>
                         <th>Policy</th>
                         <th className="num">Reward</th>
-                        <th style={{ width: "22%" }}>Relative Return</th>
-                        <th className="num">Throughput</th>
+                        <th style={{ width: "16%" }}>Return</th>
+                        <th className="num">QPS</th>
+                        <th className="num">Agg Tok/s</th>
+                        <th className="num">Req Tok/s</th>
                         <th className="num">Prefix Hit</th>
-                        <th className="num">P95 Latency</th>
-                        <th className="num">Preemptions</th>
-                        <th className="num">PCIe MiB</th>
+                        <th className="num">TTFT P95</th>
+                        <th className="num">ITL P99</th>
+                        <th className="num">Preempt</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -118,11 +133,13 @@ export function RunsTab({
                                 />
                               </div>
                             </td>
-                            <td className="num">{s.mean_throughput_tok_s.toFixed(1)} tok/s</td>
+                            <td className="num">{s.mean_qps !== undefined ? s.mean_qps.toFixed(2) : "--"}</td>
+                            <td className="num">{s.mean_throughput_tok_s.toFixed(1)}</td>
+                            <td className="num">{s.mean_per_req_tok_s !== undefined ? s.mean_per_req_tok_s.toFixed(1) : "--"}</td>
                             <td className="num">{(s.mean_prefix_hit_rate * 100).toFixed(1)}%</td>
-                            <td className="num">{s.mean_p95_latency_ms.toFixed(1)} ms</td>
+                            <td className="num">{s.mean_ttft_p95_ms !== undefined ? `${s.mean_ttft_p95_ms.toFixed(0)}ms` : "--"}</td>
+                            <td className="num">{s.mean_itl_p99_ms !== undefined ? `${s.mean_itl_p99_ms.toFixed(1)}ms` : "--"}</td>
                             <td className="num">{s.mean_preemptions.toFixed(2)}</td>
-                            <td className="num">{s.mean_pcie_mib.toFixed(2)}</td>
                           </tr>
                         );
                       })}
@@ -139,7 +156,7 @@ export function RunsTab({
       <div className="panel">
         <div className="panel-header">
           <span>GRPO Verifiable-Reward Rollout Inspector (MongoDB Atlas)</span>
-          <div style={{ display: "flex", gap: 6 }}>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             {grpoRuns.map((g, idx) => (
               <button
                 key={g.id}
@@ -152,6 +169,14 @@ export function RunsTab({
                 {g.model_id} ({g.summary.total_rollouts} rollouts)
               </button>
             ))}
+            {activeGrpo?.has_trace ? (
+              <button
+                className="btn btn-primary"
+                onClick={() => onOpenTrace({ kind: "grpo", id: activeGrpo.id })}
+              >
+                Inspect Perfetto Trace &rarr;
+              </button>
+            ) : null}
           </div>
         </div>
         <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -164,11 +189,15 @@ export function RunsTab({
             <>
               <div className="grid-5">
                 <div className="stat-box">
-                  <div className="stat-label">Mean Reward</div>
+                  <div className="stat-label">Mean Reward (Fmt + Corr)</div>
                   <div className="stat-val" style={{ color: "var(--green)" }}>
                     {activeGrpo.summary.mean_reward.toFixed(4)}
                   </div>
-                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{activeGrpo.backend}</div>
+                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    {activeGrpo.summary.mean_format_reward !== undefined
+                      ? `Fmt ${activeGrpo.summary.mean_format_reward.toFixed(2)} + Corr ${(activeGrpo.summary.mean_correctness_reward ?? 0).toFixed(2)}`
+                      : activeGrpo.backend}
+                  </div>
                 </div>
                 <div className="stat-box">
                   <div className="stat-label">Pass@1 / Pass@{activeGrpo.summary.group_size}</div>
@@ -176,29 +205,36 @@ export function RunsTab({
                     {(activeGrpo.summary.pass_at_1 * 100).toFixed(1)}% / {(activeGrpo.summary.pass_at_g * 100).toFixed(1)}%
                   </div>
                   <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                    {activeGrpo.summary.num_tasks} tasks × G={activeGrpo.summary.group_size}
+                    Zero-Var Groups: {((activeGrpo.summary.zero_variance_group_rate ?? 0) * 100).toFixed(1)}%
                   </div>
                 </div>
                 <div className="stat-box">
-                  <div className="stat-label">Prefix Cache Savings</div>
+                  <div className="stat-label">QPS / Useful RL Goodput</div>
+                  <div className="stat-val" style={{ color: "var(--cyan)" }}>
+                    {activeGrpo.summary.qps !== undefined ? `${activeGrpo.summary.qps.toFixed(2)} /s` : "--"}
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    Useful: {(activeGrpo.summary.useful_rollouts_per_sec ?? 0).toFixed(2)} rollouts/s
+                  </div>
+                </div>
+                <div className="stat-box">
+                  <div className="stat-label">Prefix Cache / Radix Hit</div>
                   <div className="stat-val" style={{ color: "var(--purple)" }}>
-                    {(activeGrpo.summary.mean_prefix_cache_ratio * 100).toFixed(1)}%
+                    {(activeGrpo.summary.mean_prefix_cache_ratio * 100).toFixed(1)}% /{" "}
+                    {(activeGrpo.summary.radix_tree_hit_rate * 100).toFixed(1)}%
                   </div>
                   <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
                     {activeGrpo.summary.total_cached_tokens.toLocaleString()} /{" "}
-                    {activeGrpo.summary.total_prompt_tokens.toLocaleString()} prompt tok
+                    {activeGrpo.summary.total_prompt_tokens.toLocaleString()} tok
                   </div>
                 </div>
                 <div className="stat-box">
-                  <div className="stat-label">Radix Tree Hit Rate</div>
-                  <div className="stat-val" style={{ color: "var(--green)" }}>
-                    {(activeGrpo.summary.radix_tree_hit_rate * 100).toFixed(1)}%
-                  </div>
-                </div>
-                <div className="stat-box">
-                  <div className="stat-label">Mean Decode Speed</div>
+                  <div className="stat-label">Decode Speed / TTFT P95</div>
                   <div className="stat-val" style={{ color: "var(--yellow)" }}>
                     {activeGrpo.summary.mean_decode_tok_s.toFixed(1)} tok/s
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    TTFT P95: {(activeGrpo.summary.ttft_p95_ms ?? 0).toFixed(1)} ms
                   </div>
                 </div>
               </div>

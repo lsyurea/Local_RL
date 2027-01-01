@@ -102,16 +102,27 @@ def test_dashboard_cors_pna_and_bearer_token_guard() -> None:
     with DashboardServer(collector=collector, host="127.0.0.1", port=0, auth_token="secret-123") as srv:
         base = srv.url
 
-        # OPTIONS preflight returns CORS + Private Network Access header
+        # OPTIONS preflight allows trusted Cloud Studio origin with Private Network Access header
+        trusted_origin = "https://local-rl-307586730161.us-central1.run.app"
         opt_req = urllib.request.Request(
             f"{base}/api/latest",
             method="OPTIONS",
-            headers={"Origin": "https://local-rl.run.app"},
+            headers={"Origin": trusted_origin},
         )
         with urllib.request.urlopen(opt_req, timeout=3) as resp:
             assert resp.status == 204
             assert resp.headers.get("Access-Control-Allow-Private-Network") == "true"
-            assert resp.headers.get("Access-Control-Allow-Origin") == "https://local-rl.run.app"
+            assert resp.headers.get("Access-Control-Allow-Origin") == trusted_origin
+
+        # Untrusted third-party origin does NOT receive CORS allow header
+        bad_opt_req = urllib.request.Request(
+            f"{base}/api/latest",
+            method="OPTIONS",
+            headers={"Origin": "https://untrusted.example.com"},
+        )
+        with urllib.request.urlopen(bad_opt_req, timeout=3) as resp:
+            assert resp.status == 204
+            assert resp.headers.get("Access-Control-Allow-Origin") is None
 
         # Missing token rejected with 401
         with pytest.raises(urllib.error.HTTPError) as exc_info:

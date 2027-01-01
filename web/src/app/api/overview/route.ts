@@ -20,37 +20,30 @@ export async function GET() {
       return NextResponse.json(fallback);
     }
 
-    const [
-      telemetryCount,
-      rlCount,
-      grpoCount,
-      hwDoc,
-      telemetryRaw,
-      rlRaw,
-      grpoRaw,
-    ] = await Promise.all([
+    const [telemetryCount, rlCount, grpoCount, hwDoc, telemetryRaw, rlRaw, grpoRaw] = await Promise.all([
       db.collection("telemetry").estimatedDocumentCount(),
       db.collection("rl_runs").estimatedDocumentCount(),
       db.collection("grpo_runs").estimatedDocumentCount(),
       db.collection("hardware_profiles").findOne({}, { sort: { updatedAt: -1 } }),
       db.collection("telemetry").find({}).sort({ timestamp: -1 }).limit(180).toArray(),
-      db.collection("rl_runs").find({}).sort({ timestamp: -1 }).limit(10).toArray(),
-      db.collection("grpo_runs").find({}).sort({ timestamp: -1 }).limit(10).toArray(),
+      // Exclude heavy perfetto_trace payload from list query; loaded on demand via /api/trace/[id]
+      db.collection("rl_runs").find({}, { projection: { perfetto_trace: 0 } }).sort({ timestamp: -1 }).limit(12).toArray(),
+      db.collection("grpo_runs").find({}, { projection: { perfetto_trace: 0 } }).sort({ timestamp: -1 }).limit(12).toArray(),
     ]);
 
-    const telemetry: TelemetryPoint[] = telemetryRaw
-      .reverse()
-      .map((d) => {
-        const { _id, createdAt, ...rest } = d as Record<string, unknown>;
-        void _id;
-        void createdAt;
-        return rest as unknown as TelemetryPoint;
-      });
+    const telemetry: TelemetryPoint[] = telemetryRaw.reverse().map((d) => {
+      const { _id, createdAt, ...rest } = d as Record<string, unknown>;
+      void _id;
+      void createdAt;
+      return rest as unknown as TelemetryPoint;
+    });
 
     const schedulerRuns: SchedulerRunDoc[] = rlRaw.map((d) => ({
       id: String(d._id),
       device_id: String(d.device_id || "local"),
       timestamp: Number(d.timestamp || 0),
+      has_trace: Boolean(d.has_trace),
+      trace_events_count: Number(d.trace_events_count || 0),
       report: d.report as SchedulerRunDoc["report"],
     }));
 
@@ -61,6 +54,8 @@ export async function GET() {
       model_id: String(d.model_id || "qwen2.5-1.5b"),
       gpu_name: String(d.gpu_name || "NVIDIA GPU"),
       backend: String(d.backend || "llama.cpp"),
+      has_trace: Boolean(d.has_trace),
+      trace_events_count: Number(d.trace_events_count || 0),
       summary: d.summary as GrpoRunDoc["summary"],
       samples: (d.samples as GrpoRunDoc["samples"]) || [],
     }));

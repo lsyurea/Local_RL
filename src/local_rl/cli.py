@@ -152,6 +152,11 @@ def _cmd_train_scheduler(args: argparse.Namespace) -> int:
         dest = Path(args.out_json)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8")
+    if args.trace_out and report.perfetto_trace is not None:
+        dest = Path(args.trace_out)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(report.perfetto_trace, separators=(",", ":")), encoding="utf-8")
+        print(f"Saved Perfetto trace to {dest}")
     if args.cloud_url:
         try:
             CloudSyncClient(args.cloud_url, args.api_key).push_scheduler_run(report, hardware=hw)
@@ -166,16 +171,23 @@ def _cmd_train_scheduler(args: argparse.Namespace) -> int:
         f"Training Return ({report.train_episodes} eps): {report.train_reward_start:.2f} -> {report.train_reward_end:.2f}\n"
     )
     header = (
-        f"{'Policy':<19} {'Reward':>8} {'Tok/s':>8} {'PrefixHit':>10} "
-        f"{'P95(ms)':>9} {'Preempt':>8} {'Done':>6} {'PCIe(MB)':>9}"
+        f"{'Policy':<18} {'Reward':>7} {'QPS':>6} {'AggTok/s':>9} {'ReqTok/s':>9} "
+        f"{'Hit%':>6} {'TTFT95':>8} {'ITL99':>7} {'Preempt':>7}"
     )
     print(header)
     print("-" * len(header))
     for s in report.summaries:
         print(
-            f"{s.policy_name:<19} {s.mean_reward:>8.2f} {s.mean_throughput_tok_s:>8.1f} "
-            f"{s.mean_prefix_hit_rate * 100:>9.1f}% {s.mean_p95_latency_ms:>9.1f} "
-            f"{s.mean_preemptions:>8.2f} {s.mean_completed_requests:>6.1f} {s.mean_pcie_mib:>9.2f}"
+            f"{s.policy_name:<18} {s.mean_reward:>7.2f} {s.mean_qps:>6.2f} "
+            f"{s.mean_throughput_tok_s:>9.1f} {s.mean_per_req_tok_s:>9.1f} "
+            f"{s.mean_prefix_hit_rate * 100:>5.1f}% {s.mean_ttft_p95_ms:>6.1f}ms "
+            f"{s.mean_itl_p99_ms:>5.1f}ms {s.mean_preemptions:>7.2f}"
+        )
+    if report.summaries and report.summaries[-1].bottleneck_breakdown:
+        bn = report.summaries[-1].bottleneck_breakdown
+        print(
+            f"\nRL Bottleneck Verdict : {bn.get('primary_bottleneck')}\n"
+            f"Recommendation        : {bn.get('recommendation')}"
         )
     return 0
 
@@ -205,13 +217,20 @@ def _cmd_grpo_rollout(args: argparse.Namespace) -> int:
     print(f"=== GRPO Verifiable-Reward SLM Rollout Summary ===")
     print(f"Backend               : {backend_label}")
     print(f"Tasks x Group Size    : {res.num_tasks} x {res.group_size} = {res.total_rollouts} rollouts")
-    print(f"Mean Reward           : {res.mean_reward:.4f}")
-    print(f"Pass@1 / Pass@{res.group_size:<2}      : {res.pass_at_1 * 100:.1f}% / {res.pass_at_g * 100:.1f}%")
-    print(f"Prefix Cache Savings  : {res.total_cached_tokens:,} / {res.total_prompt_tokens:,} prompt tokens ({res.mean_prefix_cache_ratio * 100:.1f}%)")
-    print(f"Radix Tree Hit Rate   : {res.radix_tree_hit_rate * 100:.1f}%")
-    print(f"Mean Decode Speed     : {res.mean_decode_tok_s:.1f} tok/s")
+    print(f"Mean Reward           : {res.mean_reward:.4f} (format {res.mean_format_reward:.3f} + corr {res.mean_correctness_reward:.3f})")
+    print(f"Pass@1 / Pass@{res.group_size:<2}      : {res.pass_at_1 * 100:.1f}% / {res.pass_at_g * 100:.1f}% | Zero-Var Groups: {res.zero_variance_group_rate * 100:.1f}%")
+    print(f"QPS / Goodput RL      : {res.qps:.2f} rollouts/s ({res.useful_rollouts_per_sec:.2f} useful/s) | Decode: {res.mean_decode_tok_s:.1f} tok/s")
+    print(f"TTFT P50/P95 / TPOT   : {res.ttft_p50_ms:.1f} / {res.ttft_p95_ms:.1f} ms | TPOT {res.tpot_mean_ms:.2f} ms/tok | Verify {res.verify_mean_ms:.2f} ms")
+    print(f"Prefix Cache Savings  : {res.total_cached_tokens:,} / {res.total_prompt_tokens:,} prompt tokens ({res.mean_prefix_cache_ratio * 100:.1f}%) | Radix {res.radix_tree_hit_rate * 100:.1f}%")
+    if res.bottleneck_breakdown:
+        print(f"Bottleneck Verdict    : {res.bottleneck_breakdown.get('primary_bottleneck')}")
     if args.export_jsonl:
         print(f"Exported Trajectories : {args.export_jsonl}")
+    if args.trace_out and res.perfetto_trace is not None:
+        dest = Path(args.trace_out)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(res.perfetto_trace, separators=(",", ":")), encoding="utf-8")
+        print(f"Saved Perfetto Trace  : {dest}")
     if args.out_json:
         dest = Path(args.out_json)
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -351,6 +370,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rl.add_argument("--preset-rtx3050", action="store_true")
     p_rl.add_argument("--save-weights", type=str, default=None)
     p_rl.add_argument("--out-json", type=str, default=None)
+    p_rl.add_argument("--trace-out", type=str, default=None, help="Export Perfetto trace JSON (.perfetto.json).")
     p_rl.add_argument("--cloud-url", type=str, default=None, help="Optional Local_RL Cloud Studio URL.")
     p_rl.add_argument("--api-key", type=str, default=None, help="Bearer ingest key for Cloud Studio.")
     p_rl.set_defaults(func=_cmd_train_scheduler)
@@ -367,6 +387,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_grpo.add_argument("--preset-rtx3050", action="store_true")
     p_grpo.add_argument("--export-jsonl", type=str, default=None)
     p_grpo.add_argument("--out-json", type=str, default=None)
+    p_grpo.add_argument("--trace-out", type=str, default=None, help="Export Perfetto trace JSON (.perfetto.json).")
     p_grpo.add_argument("--cloud-url", type=str, default=None, help="Optional Local_RL Cloud Studio URL.")
     p_grpo.add_argument("--api-key", type=str, default=None, help="Bearer ingest key for Cloud Studio.")
     p_grpo.set_defaults(func=_cmd_grpo_rollout)

@@ -26,8 +26,8 @@ async function loadInitialOverview(): Promise<OverviewResponse> {
       db.collection("grpo_runs").estimatedDocumentCount(),
       db.collection("hardware_profiles").findOne({}, { sort: { updatedAt: -1 } }),
       db.collection("telemetry").find({}).sort({ timestamp: -1 }).limit(180).toArray(),
-      db.collection("rl_runs").find({}).sort({ timestamp: -1 }).limit(10).toArray(),
-      db.collection("grpo_runs").find({}).sort({ timestamp: -1 }).limit(10).toArray(),
+      db.collection("rl_runs").find({}, { projection: { perfetto_trace: 0 } }).sort({ timestamp: -1 }).limit(12).toArray(),
+      db.collection("grpo_runs").find({}, { projection: { perfetto_trace: 0 } }).sort({ timestamp: -1 }).limit(12).toArray(),
     ]);
 
     return {
@@ -49,6 +49,8 @@ async function loadInitialOverview(): Promise<OverviewResponse> {
         id: String(d._id),
         device_id: String(d.device_id || "local"),
         timestamp: Number(d.timestamp || 0),
+        has_trace: Boolean(d.has_trace),
+        trace_events_count: Number(d.trace_events_count || 0),
         report: d.report as SchedulerRunDoc["report"],
       })),
       grpo_runs: grpoRaw.map((d) => ({
@@ -58,6 +60,8 @@ async function loadInitialOverview(): Promise<OverviewResponse> {
         model_id: String(d.model_id || "qwen2.5-1.5b"),
         gpu_name: String(d.gpu_name || "NVIDIA GPU"),
         backend: String(d.backend || "llama.cpp"),
+        has_trace: Boolean(d.has_trace),
+        trace_events_count: Number(d.trace_events_count || 0),
         summary: d.summary as GrpoRunDoc["summary"],
         samples: (d.samples as GrpoRunDoc["samples"]) || [],
       })),

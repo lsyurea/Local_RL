@@ -13,6 +13,20 @@ from local_rl.monitor.collector import HardwareTelemetryCollector, format_promet
 from local_rl.monitor.dashboard_ui import DASHBOARD_HTML
 
 
+DEFAULT_ALLOWED_ORIGINS: tuple[str, ...] = (
+    "https://local-rl-307586730161.us-central1.run.app",
+)
+
+
+def _is_origin_allowed(origin: str, allowed_origins: tuple[str, ...]) -> bool:
+    if not origin:
+        return False
+    if "*" in allowed_origins or origin in allowed_origins:
+        return True
+    parsed = urllib.parse.urlparse(origin)
+    return parsed.hostname in {"127.0.0.1", "localhost"}
+
+
 class DashboardServer:
     """Zero-dependency local HTTP dashboard & Prometheus metrics exporter."""
 
@@ -22,11 +36,13 @@ class DashboardServer:
         host: str = "127.0.0.1",
         port: int = 8765,
         auth_token: str | None = None,
+        allowed_origins: tuple[str, ...] = DEFAULT_ALLOWED_ORIGINS,
     ) -> None:
         self.collector = collector
         self.host = host
         self.requested_port = port
         self.auth_token = auth_token.strip() if auth_token else None
+        self.allowed_origins = allowed_origins
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -43,6 +59,7 @@ class DashboardServer:
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         collector = self.collector
         auth_token = self.auth_token
+        allowed_origins = self.allowed_origins
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:
@@ -50,13 +67,14 @@ class DashboardServer:
                 return
 
             def _write_cors_headers(self) -> None:
-                origin = self.headers.get("Origin") or "*"
-                self.send_header("Access-Control-Allow-Origin", origin)
-                self.send_header("Vary", "Origin")
-                self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-                # Enables HTTPS Cloud Run / GitHub Pages UI to connect to localhost:8765 in Chrome/Edge
-                self.send_header("Access-Control-Allow-Private-Network", "true")
+                origin = self.headers.get("Origin") or ""
+                if _is_origin_allowed(origin, allowed_origins):
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Vary", "Origin")
+                    self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+                    self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                    # Enables trusted Cloud Studio / localhost origins to connect via Chrome PNA
+                    self.send_header("Access-Control-Allow-Private-Network", "true")
 
             def _send(self, code: int, body: bytes, content_type: str) -> None:
                 self.send_response(code)

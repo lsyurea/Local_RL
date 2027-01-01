@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { getDb } from "@/lib/mongodb";
 
@@ -7,7 +8,26 @@ function isAuthorized(req: NextRequest): boolean {
   const expected = process.env.INGEST_API_KEY;
   if (!expected) return false;
   const header = req.headers.get("authorization") || "";
-  return header === `Bearer ${expected}`;
+  const want = `Bearer ${expected}`;
+  const a = Buffer.from(header, "utf8");
+  const b = Buffer.from(want, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function sanitizeTrace(raw: unknown): { doc: Record<string, unknown> | null; count: number } {
+  if (!raw || typeof raw !== "object") return { doc: null, count: 0 };
+  const obj = raw as Record<string, unknown>;
+  if (!Array.isArray(obj.traceEvents)) return { doc: null, count: 0 };
+  const trimmed = obj.traceEvents.slice(0, 1800);
+  return {
+    doc: {
+      displayTimeUnit: typeof obj.displayTimeUnit === "string" ? obj.displayTimeUnit : "ms",
+      otherData: obj.otherData && typeof obj.otherData === "object" ? obj.otherData : {},
+      traceEvents: trimmed,
+    },
+    count: trimmed.length,
+  };
 }
 
 export async function POST(req: NextRequest) {
@@ -64,14 +84,18 @@ export async function POST(req: NextRequest) {
       if (!report || typeof report !== "object") {
         return NextResponse.json({ error: "missing_report" }, { status: 400 });
       }
+      const { doc: traceDoc, count: traceCount } = sanitizeTrace(body.perfetto_trace);
       const res = await db.collection("rl_runs").insertOne({
         device_id: deviceId,
         timestamp: Number(body.timestamp) || Date.now() / 1000,
         report,
         hardware: body.hardware ?? null,
+        has_trace: traceDoc !== null,
+        trace_events_count: traceCount,
+        perfetto_trace: traceDoc,
         createdAt: now,
       });
-      return NextResponse.json({ ok: true, type, id: String(res.insertedId) });
+      return NextResponse.json({ ok: true, type, id: String(res.insertedId), trace_events: traceCount });
     }
 
     if (type === "grpo_run") {
@@ -80,6 +104,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "missing_summary" }, { status: 400 });
       }
       const samples = Array.isArray(body.samples) ? body.samples.slice(0, 80) : [];
+      const { doc: traceDoc, count: traceCount } = sanitizeTrace(body.perfetto_trace);
       const res = await db.collection("grpo_runs").insertOne({
         device_id: deviceId,
         timestamp: Number(body.timestamp) || Date.now() / 1000,
@@ -88,9 +113,12 @@ export async function POST(req: NextRequest) {
         backend: String(body.backend || "llama.cpp"),
         summary,
         samples,
+        has_trace: traceDoc !== null,
+        trace_events_count: traceCount,
+        perfetto_trace: traceDoc,
         createdAt: now,
       });
-      return NextResponse.json({ ok: true, type, id: String(res.insertedId) });
+      return NextResponse.json({ ok: true, type, id: String(res.insertedId), trace_events: traceCount });
     }
 
     return NextResponse.json({ error: `unsupported_type:${type}` }, { status: 400 });

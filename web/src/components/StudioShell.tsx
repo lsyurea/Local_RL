@@ -2,16 +2,18 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import { BudgeterTab } from "@/components/BudgeterTab";
+import { ProfilerTab, type TraceSelection } from "@/components/ProfilerTab";
 import { RunsTab } from "@/components/RunsTab";
 import { SimulatorTab } from "@/components/SimulatorTab";
 import { TelemetryTab } from "@/components/TelemetryTab";
 import type { OverviewResponse } from "@/lib/types";
 
-type TabId = "telemetry" | "budgeter" | "simulator" | "runs";
+type TabId = "telemetry" | "budgeter" | "simulator" | "runs" | "profiler";
 
 export function StudioShell({ initialData }: { initialData: OverviewResponse }) {
   const [activeTab, setActiveTab] = useState<TabId>("telemetry");
   const [data, setData] = useState<OverviewResponse>(initialData);
+  const [traceSel, setTraceSel] = useState<TraceSelection | null>(null);
 
   const refreshCloud = useCallback(async () => {
     try {
@@ -31,6 +33,15 @@ export function StudioShell({ initialData }: { initialData: OverviewResponse }) 
     }, 15000);
     return () => clearInterval(id);
   }, [refreshCloud]);
+
+  const handleOpenTrace = (sel: TraceSelection) => {
+    setTraceSel(sel);
+    setActiveTab("profiler");
+  };
+
+  const tracedCount =
+    data.scheduler_runs.filter((r) => r.has_trace).length +
+    data.grpo_runs.filter((g) => g.has_trace).length;
 
   return (
     <>
@@ -85,6 +96,12 @@ export function StudioShell({ initialData }: { initialData: OverviewResponse }) 
         >
           4. MongoDB RL &amp; GRPO Runs ({data.scheduler_runs.length + data.grpo_runs.length})
         </button>
+        <button
+          className={`tab-btn ${activeTab === "profiler" ? "active" : ""}`}
+          onClick={() => setActiveTab("profiler")}
+        >
+          5. MLOps Profiler &amp; Perfetto Trace ({tracedCount})
+        </button>
       </nav>
 
       <main className="container">
@@ -99,6 +116,14 @@ export function StudioShell({ initialData }: { initialData: OverviewResponse }) 
             grpoRuns={data.grpo_runs}
             mongodbConnected={data.mongodb_connected}
             onRefresh={() => void refreshCloud()}
+            onOpenTrace={handleOpenTrace}
+          />
+        ) : null}
+        {activeTab === "profiler" ? (
+          <ProfilerTab
+            schedulerRuns={data.scheduler_runs}
+            grpoRuns={data.grpo_runs}
+            initialSelection={traceSel}
           />
         ) : null}
       </main>
